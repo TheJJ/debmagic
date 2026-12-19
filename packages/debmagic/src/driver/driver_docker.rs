@@ -334,19 +334,49 @@ impl DriverDocker {
         container_name_metadata(&Self::container_name_for(environment))
     }
 
+    /// Start a detached Docker container named `self.container_name` from
+    /// `image` with `environment.root_dir` mounted at `/debmagic`.
+    async fn run_container(
+        &self,
+        image: &str,
+        label: Option<&str>,
+        mounts: &[crate::environment::MountSpec],
+        override_entrypoint_sleep: bool,
+    ) -> anyhow::Result<()> {
+        let mut run = Command::new("docker");
+        run.args(["run", "--detach", "--name", &self.container_name]);
+        if let Some(label) = label {
+            run.args(["--label", label]);
+        }
+        if override_entrypoint_sleep {
+            run.args(["--entrypoint", "sleep"]);
+        }
+        run.arg("--mount").arg(bind_mount_arg(
+            &self.environment.root_dir,
+            ENVIRONMENT_DIR_IN_CONTAINER,
+            false,
+        ));
+        for mount in mounts {
+            run.arg("--mount").arg(bind_mount_arg(
+                &mount.host_path,
+                &mount.container_path,
+                mount.readonly,
+            ));
+        }
+        run.arg(image);
+        if override_entrypoint_sleep {
+            run.arg("infinity");
+        }
+        run_checked(&mut run, "starting docker container").await
+    }
+
     pub async fn create(
         environment: &Environment,
-        driver_config: &DriverConfig,
-        overrides: &DriverDockerConfigOverrides,
+        base_image: &str,
         apt: &crate::apt::AptPlan,
         mounts: &[crate::environment::MountSpec],
         force_recreate: bool,
     ) -> anyhow::Result<Self> {
-        let base_image = overrides.base_image.clone().unwrap_or_else(|| {
-            driver_config
-                .docker
-                .base_image_for_distro(&environment.distro)
-        });
         let uid = unsafe { libc::geteuid() }.to_string();
         let gid = unsafe { libc::getegid() }.to_string();
         let build_root = environment.root_dir.to_string_lossy();
@@ -357,7 +387,7 @@ impl DriverDocker {
             archives: &apt.archives,
             services: environment.purpose.allows_services(),
         };
-        let dockerfile = dockerfile(environment, &base_image, &setup);
+        let dockerfile = dockerfile(environment, base_image, &setup);
         let image_fingerprint = environment_fingerprint(&[
             "docker",
             &dockerfile,
@@ -428,32 +458,25 @@ impl DriverDocker {
                 build_build_image(environment, &dockerfile, &setup, &docker_image_name).await?;
                 driver.image_created = image_created(&docker_image_name).await?;
             }
-            let mut run = Command::new("docker");
-            run.args([
-                "run",
-                "--detach",
-                "--name",
-                &driver.container_name,
-                "--label",
-                &format!("{ENVIRONMENT_LABEL}={desired_fingerprint}"),
-                "--mount",
-            ])
-            .arg(bind_mount_arg(
-                &environment.root_dir,
-                ENVIRONMENT_DIR_IN_CONTAINER,
-                false,
-            ));
-            for mount in mounts {
-                run.arg("--mount").arg(bind_mount_arg(
-                    &mount.host_path,
-                    &mount.container_path,
-                    mount.readonly,
-                ));
-            }
-            run.arg(&docker_image_name);
-            run_checked(&mut run, "starting docker container").await?;
+            let label = format!("{ENVIRONMENT_LABEL}={desired_fingerprint}");
+            driver
+                .run_container(&docker_image_name, Some(&label), mounts, false)
+                .await?;
         }
 
+        Ok(driver)
+    }
+
+    /// Start a bare ephemeral container from `base_image` with
+    /// `environment.root_dir` mounted at `/debmagic` and no Dockerfile build.
+    pub async fn create_bare(environment: &Environment, base_image: &str) -> anyhow::Result<Self> {
+        let driver = Self {
+            environment: environment.clone(),
+            container_name: Self::container_name_for(environment),
+            reused_environment: false,
+            image_created: None,
+        };
+        driver.run_container(base_image, None, &[], true).await?;
         Ok(driver)
     }
 

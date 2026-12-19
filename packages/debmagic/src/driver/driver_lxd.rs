@@ -682,11 +682,179 @@ impl DriverLxd {
         )
     }
 
+    /// Launch a bare LXD/Incus instance from `base_image` with
+    /// `environment.root_dir` bind-mounted at `/debmagic` and no apt/user
+    /// provisioning. Sets `raw.idmap` for containers so the host user owns
+    /// `/debmagic` inside the container (needed both for builds and for
+    /// unlinking top-level entries during root cleanup). When `wait_full_boot`
+    /// is true, waits for cloud-init/VM boot readiness; otherwise only waits
+    /// until `exec` works.
+    pub async fn create_bare(
+        variant: LxdVariant,
+        environment: &Environment,
+        driver_config: &DriverConfig,
+        overrides: &DriverLxdConfigOverrides,
+        base_image: &str,
+        wait_full_boot: bool,
+    ) -> anyhow::Result<Self> {
+        let project = Self::resolve_project(driver_config, overrides);
+        let vm = Self::resolve_vm(driver_config, overrides);
+        let nesting = overrides.nesting.unwrap_or(driver_config.lxd.nesting);
+        let lxd_profiles = if !overrides.profiles.is_empty() {
+            overrides.profiles.clone()
+        } else {
+            driver_config.lxd.profiles.clone()
+        };
+        let driver = Self {
+            variant,
+            environment: environment.clone(),
+            container_name: Self::container_name_for(environment),
+            project,
+            vm,
+            reused_environment: false,
+            image_created: None,
+        };
+
+        let mut init = driver.lxd_cmd("init");
+        // `lxc init` reads instance YAML from stdin whenever stdin is
+        // a non-TTY pipe, which deadlocks under `env launch --wait`.
+        init.stdin(Stdio::null());
+        if driver.vm {
+            init.arg("--vm");
+        }
+        // Skip `--ephemeral` for testbed VMs: restoring a stateless VM
+        // snapshot requires stopping the VM first, and LXD/Incus
+        // auto-deletes ephemeral instances on stop. Non-test VMs (e.g.
+        // builds or standalone launches) still use `--ephemeral` under
+        // Persistence::No; testbed VMs are torn down by `cleanup()`.
+        let allow_ephemeral =
+            !(driver.vm && driver.environment.purpose == crate::driver::EnvironmentPurpose::Test);
+        if driver.environment.persistence == crate::driver::Persistence::No && allow_ephemeral {
+            init.arg("--ephemeral");
+        }
+        for profile in &lxd_profiles {
+            init.args(["--profile", profile]);
+        }
+        if nesting && !driver.vm {
+            init.args(["--config", "security.nesting=true"]);
+        }
+        init.args([base_image, &driver.container_name]);
+        run_checked(
+            &mut init,
+            &format!(
+                "initialising {} {}",
+                driver.variant.binary(),
+                driver.instance_noun()
+            ),
+        )
+        .await?;
+
+        let start_result: anyhow::Result<()> = async {
+            // Map the host user's uid/gid to BUILD_USER_UID inside containers
+            // so that files in the bind-mounted build root are writable and
+            // container root has CAP_DAC_OVERRIDE over it. VMs do not use
+            // user-namespace raw.idmap (they use `shift=true` on disk devices).
+            if !driver.vm {
+                let host_uid = unsafe { libc::geteuid() };
+                let host_gid = unsafe { libc::getegid() };
+                if host_uid != 0 {
+                    let idmap = format!(
+                        "uid {} {}\ngid {} {}",
+                        host_uid, BUILD_USER_UID, host_gid, BUILD_USER_GID
+                    );
+                    run_checked(
+                        driver
+                            .lxd_cmd("config")
+                            .arg("set")
+                            .arg(&driver.container_name)
+                            .arg("raw.idmap")
+                            .arg(&idmap),
+                        "setting raw.idmap on container",
+                    )
+                    .await?;
+                }
+            }
+
+            let device_name = driver.source_device_name();
+            driver
+                .add_or_replace_disk_device(
+                    &device_name,
+                    &driver.environment.root_dir,
+                    ENVIRONMENT_DIR_IN_CONTAINER,
+                    false,
+                )
+                .await?;
+
+            run_checked(
+                driver.lxd_cmd("start").arg(&driver.container_name),
+                &format!(
+                    "starting {} {}",
+                    driver.variant.binary(),
+                    driver.instance_noun()
+                ),
+            )
+            .await?;
+
+            if !wait_full_boot {
+                driver
+                    .wait_exec_only(std::time::Duration::from_secs(CONTAINER_BOOT_TIMEOUT_SECS))
+                    .await?;
+            } else if driver.vm {
+                // VMs always require waiting for lxd-agent/incus-agent before
+                // the first exec; Ubuntu containers also wait for cloud-init.
+                driver
+                    .wait_boot_ready(std::time::Duration::from_secs(VM_BOOT_TIMEOUT_SECS))
+                    .await?;
+            } else if matches!(driver.environment.distro.distro, Distro::Ubuntu) {
+                driver
+                    .wait_boot_ready(std::time::Duration::from_secs(CONTAINER_BOOT_TIMEOUT_SECS))
+                    .await?;
+            }
+            Ok(())
+        }
+        .await;
+
+        if let Err(error) = start_result {
+            if let Err(cleanup_error) = driver.container_delete_force().await {
+                return Err(error.context(format!(
+                    "also failed to remove {} container: {cleanup_error}",
+                    driver.variant.binary()
+                )));
+            }
+            return Err(error);
+        }
+        Ok(driver)
+    }
+
+    async fn provision_apt_and_user(&self, setup: &apt::Setup<'_>) -> anyhow::Result<()> {
+        // apt runs once the run knows what to install
+        let setup_dir = self.environment.temp_dir().join(apt::SETUP_DIR);
+        setup.write(&setup_dir)?;
+        let setup_dir = self.translate_path_in_container(&setup_dir)?;
+        let script = setup.script(&setup_dir.to_string_lossy());
+        self.exec_in_container_checked(&["sh", "-ec", &script], None, true, &[])
+            .await
+            .map_err(|e| anyhow::anyhow!("Error setting up apt in container: {e}"))?;
+
+        let ensure_build_user = format!(
+            "getent group {gid} >/dev/null || groupadd --gid {gid} debmagic; \
+             getent passwd {uid} >/dev/null || useradd --uid {uid} --gid {gid} -m debmagic",
+            uid = BUILD_USER_UID,
+            gid = BUILD_USER_GID,
+        );
+        self.exec_in_container_checked(&["sh", "-ec", &ensure_build_user], None, true, &[])
+            .await
+            .map_err(|e| anyhow::anyhow!("Error creating build user in container: {e}"))?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub async fn create(
         variant: LxdVariant,
         environment: &Environment,
         driver_config: &DriverConfig,
         overrides: &DriverLxdConfigOverrides,
+        base_image: &str,
         apt: &crate::apt::AptPlan,
         mounts: &[crate::environment::MountSpec],
         force_recreate: bool,
@@ -694,11 +862,6 @@ impl DriverLxd {
         let container_name = Self::container_name_for(environment);
         let project = Self::resolve_project(driver_config, overrides);
         let vm = Self::resolve_vm(driver_config, overrides);
-        let base_image = overrides.base_image.clone().unwrap_or_else(|| {
-            driver_config
-                .lxd
-                .base_image_for_distro(variant, &environment.distro)
-        });
         let nesting = overrides.nesting.unwrap_or(driver_config.lxd.nesting);
         let lxd_profiles = if !overrides.profiles.is_empty() {
             overrides.profiles.clone()
@@ -721,7 +884,7 @@ impl DriverLxd {
             variant.binary(),
             ENVIRONMENT_SETUP_VERSION,
             &setup_fingerprint,
-            &base_image,
+            base_image,
             &environment.distro.codename,
             &host_uid,
             &host_gid,
@@ -742,7 +905,7 @@ impl DriverLxd {
         }
         let desired_fingerprint = environment_fingerprint(&fingerprint_parts);
 
-        let mut base = Self {
+        let probe = Self {
             variant,
             environment: environment.clone(),
             container_name: container_name.clone(),
@@ -752,133 +915,60 @@ impl DriverLxd {
             image_created: None,
         };
 
-        let container_entry = base.container_list_entry().await?;
+        let container_entry = probe.container_list_entry().await?;
         let environment_matches = container_entry.is_some()
-            && base.container_environment_fingerprint().await?.as_deref()
+            && probe.container_environment_fingerprint().await?.as_deref()
                 == Some(&desired_fingerprint);
         let reusing_container =
             !force_recreate && environment.persistence.reuses() && environment_matches;
-        base.reused_environment = reusing_container;
-        if !reusing_container {
+
+        let base = if reusing_container {
+            let mut reused = probe;
+            reused.reused_environment = true;
+            if !container_entry
+                .as_ref()
+                .is_some_and(DriverLxd::is_entry_running)
+            {
+                reused.container_start().await?;
+            }
+            // The build root may have been deleted and recreated on the host
+            // since the container was created, leaving its disk device bound
+            // to the dead inode.
+            if !reused.mount_is_live().await? {
+                reused.remount_build_root().await?;
+                anyhow::ensure!(
+                    reused.mount_is_live().await?,
+                    "build root mount in the {} container is stale and re-mounting did not restore it",
+                    variant.binary()
+                );
+            }
+            reused
+        } else {
+            if container_entry.is_some() {
+                probe.container_delete_force().await?;
+            }
+            let mut fresh = Self::create_bare(
+                variant,
+                environment,
+                driver_config,
+                overrides,
+                base_image,
+                true,
+            )
+            .await?;
             // Best-effort: if launching from a local prepared image, record its
             // creation timestamp so `apt::refresh` skips redundant upgrades
             // while the image is fresh.
-            base.image_created =
-                Self::find_local_image(variant, base.project.as_deref(), &base_image)
+            fresh.image_created =
+                Self::find_local_image(variant, fresh.project.as_deref(), base_image)
                     .await
                     .ok()
                     .flatten()
                     .and_then(|entry| Self::entry_created_at(&entry));
-        }
+            fresh
+        };
 
-        let mut initialized_container = false;
         let setup_result: anyhow::Result<()> = async {
-            if reusing_container {
-                let already_running = container_entry
-                    .as_ref()
-                    .is_some_and(DriverLxd::is_entry_running);
-                if !already_running {
-                    base.container_start().await?;
-                }
-                // The build root may have been deleted and recreated on the
-                // host since the container was created, leaving its disk
-                // device bound to the dead inode.
-                if !base.mount_is_live().await? {
-                    base.remount_build_root().await?;
-                    anyhow::ensure!(
-                        base.mount_is_live().await?,
-                        "build root mount in the {} container is stale and re-mounting did not restore it",
-                        variant.binary()
-                    );
-                }
-            } else {
-                if container_entry.is_some() {
-                    base.container_delete_force().await?;
-                }
-
-                let mut init = base.lxd_cmd("init");
-                // `lxc init` reads instance YAML from stdin whenever stdin is
-                // a non-TTY pipe, which deadlocks under `env launch --wait`.
-                init.stdin(Stdio::null());
-                if vm {
-                    init.arg("--vm");
-                }
-                // Skip `--ephemeral` for testbed VMs: restoring a stateless VM
-                // snapshot requires stopping the VM first, and LXD/Incus
-                // auto-deletes ephemeral instances on stop. Non-test VMs (e.g.
-                // builds or standalone launches) still use `--ephemeral` under
-                // Persistence::No; testbed VMs are torn down by `cleanup()`.
-                let allow_ephemeral =
-                    !(vm && environment.purpose == crate::driver::EnvironmentPurpose::Test);
-                if environment.persistence == crate::driver::Persistence::No && allow_ephemeral {
-                    init.arg("--ephemeral");
-                }
-                for profile in &lxd_profiles {
-                    init.args(["--profile", profile]);
-                }
-                if nesting && !vm {
-                    init.args(["--config", "security.nesting=true"]);
-                }
-                init.args([&base_image, &container_name]);
-                run_checked(
-                    &mut init,
-                    &format!("initialising {} {}", variant.binary(), base.instance_noun()),
-                )
-                .await?;
-                initialized_container = true;
-
-                // Map the host user's uid/gid to BUILD_USER_UID inside containers
-                // so that files in the bind-mounted build root are writable.
-                // VMs do not use user-namespace raw.idmap (they use `shift=true`
-                // on disk devices instead).
-                if !vm {
-                    let host_uid = unsafe { libc::geteuid() };
-                    let host_gid = unsafe { libc::getegid() };
-                    if host_uid != 0 {
-                        let idmap = format!(
-                            "uid {} {}\ngid {} {}",
-                            host_uid, BUILD_USER_UID, host_gid, BUILD_USER_GID
-                        );
-                        run_checked(
-                            base.lxd_cmd("config")
-                                .arg("set")
-                                .arg(&container_name)
-                                .arg("raw.idmap")
-                                .arg(&idmap),
-                            "setting raw.idmap on container",
-                        )
-                        .await?;
-                    }
-                }
-
-                let device_name = base.source_device_name();
-                base.add_or_replace_disk_device(
-                    &device_name,
-                    &environment.root_dir,
-                    ENVIRONMENT_DIR_IN_CONTAINER,
-                    false,
-                )
-                .await?;
-
-                run_checked(
-                    base.lxd_cmd("start").arg(&container_name),
-                    &format!("starting {} {}", variant.binary(), base.instance_noun()),
-                )
-                .await?;
-
-                // VMs always require waiting for lxd-agent/incus-agent before
-                // the first exec; Ubuntu containers also wait for cloud-init.
-                if vm {
-                    base.wait_boot_ready(std::time::Duration::from_secs(VM_BOOT_TIMEOUT_SECS))
-                        .await?;
-                } else if matches!(environment.distro.distro, Distro::Ubuntu) {
-                    base.wait_boot_ready(std::time::Duration::from_secs(
-                        CONTAINER_BOOT_TIMEOUT_SECS,
-                    ))
-                    .await?;
-                }
-            }
-
             // Reconcile requested extra bind mounts (overlay devices, kept out of
             // the container fingerprint so adding/changing mounts does not rebuild).
             for mount in mounts {
@@ -892,29 +982,11 @@ impl DriverLxd {
             }
 
             if !reusing_container {
-                // apt runs once the run knows what to install
-                let setup_dir = environment.temp_dir().join(apt::SETUP_DIR);
-                setup.write(&setup_dir)?;
-                let setup_dir = base.translate_path_in_container(&setup_dir)?;
-                let script = setup.script(&setup_dir.to_string_lossy());
-                base.exec_in_container_checked(&["sh", "-ec", &script], None, true, &[])
-                    .await
-                    .map_err(|e| anyhow::anyhow!("Error setting up apt in container: {e}"))?;
-
-                let ensure_build_user = format!(
-                    "getent group {gid} >/dev/null || groupadd --gid {gid} debmagic; \
-                     getent passwd {uid} >/dev/null || useradd --uid {uid} --gid {gid} -m debmagic",
-                    uid = BUILD_USER_UID,
-                    gid = BUILD_USER_GID,
-                );
-                base.exec_in_container_checked(&["sh", "-ec", &ensure_build_user], None, true, &[])
-                    .await
-                    .map_err(|e| anyhow::anyhow!("Error creating build user in container: {e}"))?;
-
+                base.provision_apt_and_user(&setup).await?;
                 run_checked(
                     base.lxd_cmd("config")
                         .arg("set")
-                        .arg(&container_name)
+                        .arg(&base.container_name)
                         .arg(ENVIRONMENT_CONFIG_KEY)
                         .arg(&desired_fingerprint),
                     &format!("recording {} environment", variant.binary()),
@@ -926,8 +998,7 @@ impl DriverLxd {
         .await;
 
         if let Err(error) = setup_result {
-            if initialized_container && let Err(cleanup_error) = base.container_delete_force().await
-            {
+            if !reusing_container && let Err(cleanup_error) = base.container_delete_force().await {
                 return Err(error.context(format!(
                     "also failed to remove {} container: {cleanup_error}",
                     variant.binary()

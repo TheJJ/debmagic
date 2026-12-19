@@ -297,26 +297,8 @@ impl EnvironmentSetupState {
         driver_config: &DriverConfig,
         apt: &AptPlan,
         overrides: &DriverOverrides,
+        base_image: Option<String>,
     ) -> Self {
-        let base_image = match environment.driver {
-            DriverType::Docker => Some(overrides.docker.base_image.clone().unwrap_or_else(|| {
-                driver_config
-                    .docker
-                    .base_image_for_distro(&environment.distro)
-            })),
-            DriverType::Lxd | DriverType::Incus => {
-                let variant = match environment.driver {
-                    DriverType::Lxd => LxdVariant::Lxd,
-                    _ => LxdVariant::Incus,
-                };
-                Some(overrides.lxd.base_image.clone().unwrap_or_else(|| {
-                    driver_config
-                        .lxd
-                        .base_image_for_distro(variant, &environment.distro)
-                }))
-            }
-            DriverType::Bare => None,
-        };
         let (project, nesting, vm, lxd_profiles) = match environment.driver {
             DriverType::Lxd | DriverType::Incus => {
                 let project = overrides
@@ -1438,30 +1420,24 @@ pub async fn create_driver(
     if let Some(mount) = &overrides.source_mount {
         effective_overrides.mounts.push(mount.clone());
     }
-    let pkg = (!environment.package_name.is_empty()).then_some(environment.package_name.as_str());
-    if !effective_overrides.skip_base_image_discovery
-        && let Some(discovered) = discover_local_base_image(
-            environment.driver,
-            driver_config,
-            &effective_overrides,
-            &environment.distro,
-            environment.purpose,
-            pkg,
-        )
-        .await
-    {
-        crate::output::step(&format!("Using local base image '{discovered}'"));
-        effective_overrides.set_base_image_for(environment.driver, discovered);
+    let resolved = resolve_base_image(environment, driver_config, &effective_overrides).await;
+    if let Some((ref image, true)) = resolved {
+        crate::output::step(&format!("Using local base image '{image}'"));
     }
+    let base_image = resolved.map(|(image, _)| image);
     let overrides = &effective_overrides;
-    let setup_state =
-        EnvironmentSetupState::from_creation(environment, driver_config, apt, overrides);
+    let setup_state = EnvironmentSetupState::from_creation(
+        environment,
+        driver_config,
+        apt,
+        overrides,
+        base_image.clone(),
+    );
     let driver = match environment.driver {
         DriverType::Docker => Driver::Docker(
             DriverDocker::create(
                 environment,
-                driver_config,
-                &overrides.docker,
+                base_image.as_deref().expect("docker resolves a base image"),
                 apt,
                 &overrides.mounts,
                 overrides.force_recreate,
@@ -1484,6 +1460,9 @@ pub async fn create_driver(
                     environment,
                     driver_config,
                     &overrides.lxd,
+                    base_image
+                        .as_deref()
+                        .expect("lxd/incus resolves a base image"),
                     apt,
                     &overrides.mounts,
                     overrides.force_recreate,
@@ -1680,9 +1659,134 @@ pub async fn discover_local_base_image(
     None
 }
 
+/// Resolve the base image for `environment` using the standard precedence:
+/// explicit CLI `--base-image` > auto-discovered local image > `driver_config`
+/// `base_images[...]` > driver default for `distro`.
+///
+/// The boolean indicates whether the image came from automatic local discovery.
+async fn resolve_base_image(
+    environment: &Environment,
+    driver_config: &DriverConfig,
+    overrides: &DriverOverrides,
+) -> Option<(String, bool)> {
+    if environment.driver == DriverType::Bare {
+        return None;
+    }
+    if let Some(explicit) = overrides.base_image_for(environment.driver) {
+        return Some((explicit.to_string(), false));
+    }
+    let pkg = (!environment.package_name.is_empty()).then_some(environment.package_name.as_str());
+    if !overrides.skip_base_image_discovery
+        && let Some(discovered) = discover_local_base_image(
+            environment.driver,
+            driver_config,
+            overrides,
+            &environment.distro,
+            environment.purpose,
+            pkg,
+        )
+        .await
+    {
+        return Some((discovered, true));
+    }
+    let image = match environment.driver {
+        DriverType::Docker => driver_config
+            .docker
+            .base_image_for_distro(&environment.distro),
+        DriverType::Lxd => driver_config
+            .lxd
+            .base_image_for_distro(LxdVariant::Lxd, &environment.distro),
+        DriverType::Incus => driver_config
+            .lxd
+            .base_image_for_distro(LxdVariant::Incus, &environment.distro),
+        DriverType::Bare => unreachable!(),
+    };
+    Some((image, false))
+}
+
+/// Build the [`DriverOverrides`] for an orphaned-root cleanup container from
+/// `metadata`, preserving the Environment's recorded image, project, and LXD
+/// profiles while forcing container mode (`vm = no`).
+fn cleanup_overrides_from_metadata(metadata: &EnvironmentMetadata) -> DriverOverrides {
+    let mut overrides = DriverOverrides::default();
+    if let Some(state) = EnvironmentSetupState::from_metadata(&metadata.driver_metadata) {
+        if let Some(base_image) = state.base_image {
+            overrides.set_base_image_for(metadata.environment.driver, base_image);
+        }
+        overrides.lxd.project = state.project;
+        overrides.lxd.profiles = state.lxd_profiles;
+    }
+    if overrides.lxd.project.is_none() {
+        overrides.lxd.project = metadata.driver_metadata.get("project").cloned();
+    }
+    // Always use a container (not a VM) for fast root cleanup.
+    overrides.lxd.vm = Some(driver_lxd::VmMode::No);
+    overrides
+}
+
+/// Spawn a bare ephemeral container (no apt setup or user provisioning) via
+/// `driver` with `root` bind-mounted at `/debmagic`, run `reset_root()` inside
+/// it, and destroy it. Reuses the Environment's recorded image/project/profile
+/// settings (falling back to the standard image resolution) so no extra base
+/// image is downloaded.
+async fn clean_orphaned_root(
+    root: &Path,
+    driver_config: &DriverConfig,
+    metadata: &EnvironmentMetadata,
+) -> anyhow::Result<()> {
+    let mut env = metadata.environment.clone();
+    env.root_dir = root.to_path_buf();
+    env.persistence = Persistence::No;
+    env.slot = Environment::fresh_slot();
+
+    let overrides = cleanup_overrides_from_metadata(metadata);
+    let Some((base_image, _)) = resolve_base_image(&env, driver_config, &overrides).await else {
+        anyhow::bail!(
+            "orphaned root cleanup is not supported by the {} driver",
+            env.driver.as_str()
+        );
+    };
+
+    let helper = match env.driver {
+        DriverType::Docker => Driver::Docker(DriverDocker::create_bare(&env, &base_image).await?),
+        DriverType::Lxd | DriverType::Incus => {
+            let variant = match env.driver {
+                DriverType::Lxd => LxdVariant::Lxd,
+                _ => LxdVariant::Incus,
+            };
+            Driver::Lxd(
+                DriverLxd::create_bare(
+                    variant,
+                    &env,
+                    driver_config,
+                    &overrides.lxd,
+                    &base_image,
+                    false,
+                )
+                .await?,
+            )
+        }
+        DriverType::Bare => unreachable!(),
+    };
+
+    let reset_result = helper.reset_root().await;
+    let destroy_result = helper.destroy_resource().await;
+    match (reset_result, destroy_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(err), Ok(())) => Err(anyhow::Error::from(err)),
+        (Ok(()), Err(del_err)) => {
+            Err(del_err.context("failed to destroy temporary cleanup container"))
+        }
+        (Err(err), Err(del_err)) => Err(anyhow::Error::from(err).context(format!(
+            "also failed to destroy temporary cleanup container: {del_err}"
+        ))),
+    }
+}
+
 /// Remove `root` from the host. If files are owned by a container user the host
-/// cannot delete, delete them from inside that environment first. Never requires
-/// host root.
+/// cannot delete, delete them from inside that environment first (falling back
+/// to a disposable helper container if the original container is already gone).
+/// Never requires host root.
 pub async fn remove_environment_root(
     root: &Path,
     driver_config: &DriverConfig,
@@ -1709,12 +1813,36 @@ pub async fn remove_environment_root(
                         root.display()
                     )
                 })?;
-            driver.reset_root().await.with_context(|| {
-                format!(
-                    "failed to delete files inside the environment at {}",
-                    root.display()
-                )
-            })?;
+            match driver.probe_resource().await {
+                ResourceStatus::Present => {
+                    driver.reset_root().await.with_context(|| {
+                        format!(
+                            "failed to delete files inside the environment at {}",
+                            root.display()
+                        )
+                    })?;
+                }
+                ResourceStatus::Absent => {
+                    clean_orphaned_root(root, driver_config, metadata)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "failed to clean orphaned files inside {} via a temporary {} container",
+                                root.display(),
+                                driver.driver_type().as_str()
+                            )
+                        })?;
+                }
+                ResourceStatus::Unreachable => {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "failed to remove {} (permission denied) and the {} driver is unreachable",
+                            root.display(),
+                            driver.driver_type().as_str()
+                        )
+                    });
+                }
+            }
             fs::remove_dir_all(root).with_context(|| {
                 format!(
                     "failed to remove {} after deleting its contents from inside the environment",
@@ -1746,6 +1874,65 @@ mod tests {
         assert_eq!(entry.gid, "1000");
         assert_eq!(entry.home, "/home/ubuntu");
         assert!(PasswdEntry::parse("nobodyx", "").is_err());
+    }
+
+    #[tokio::test]
+    async fn cleanup_reuses_recorded_base_image_project_and_profiles_in_container_mode() {
+        let mut env = sample_environment("pkg-1.0");
+        env.driver = DriverType::Lxd;
+        env.distro = DistroVersion::new(Distro::Ubuntu, "resolute", "26.04");
+        let setup = EnvironmentSetupState {
+            base_image: Some("debmagic-resolute-autopkgtest-controller".into()),
+            project: Some("work".into()),
+            vm: Some(true),
+            lxd_profiles: vec!["default".into(), "custom".into()],
+            ..Default::default()
+        };
+        let mut driver_metadata = HashMap::new();
+        driver_metadata.insert(SETUP_STATE_KEY.into(), setup.to_json().unwrap());
+        let metadata = EnvironmentMetadata {
+            environment: env.clone(),
+            driver_metadata,
+        };
+
+        let overrides = cleanup_overrides_from_metadata(&metadata);
+        assert_eq!(
+            overrides.lxd.base_image.as_deref(),
+            Some("debmagic-resolute-autopkgtest-controller")
+        );
+        assert_eq!(overrides.lxd.project.as_deref(), Some("work"));
+        assert_eq!(overrides.lxd.profiles, vec!["default", "custom"]);
+        assert_eq!(overrides.lxd.vm, Some(driver_lxd::VmMode::No));
+        assert_eq!(
+            resolve_base_image(&env, &DriverConfig::default(), &overrides)
+                .await
+                .map(|(img, _)| img)
+                .as_deref(),
+            Some("debmagic-resolute-autopkgtest-controller")
+        );
+
+        // Without recorded setup_state, falls back to driver_config.base_images.
+        let mut config = DriverConfig::default();
+        config
+            .lxd
+            .base_images
+            .insert("ubuntu:resolute".into(), "custom:ubuntu/resolute".into());
+        let fallback_meta = EnvironmentMetadata {
+            environment: env.clone(),
+            driver_metadata: HashMap::from([("project".into(), "fallback-proj".into())]),
+        };
+        let fallback_overrides = cleanup_overrides_from_metadata(&fallback_meta);
+        assert_eq!(
+            fallback_overrides.lxd.project.as_deref(),
+            Some("fallback-proj")
+        );
+        assert_eq!(
+            resolve_base_image(&env, &config, &fallback_overrides)
+                .await
+                .map(|(img, _)| img)
+                .as_deref(),
+            Some("custom:ubuntu/resolute")
+        );
     }
 
     #[test]

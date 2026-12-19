@@ -1539,8 +1539,8 @@ pub async fn claim_and_destroy(
 /// Destroy an Environment this process has marked `destroying`: its Driver
 /// resource, Host root, and registry row, in that order. Any failure keeps
 /// the claim, so the row stays `destroying` (no new Attachments) and still
-/// records the resource for a later `env rm`. With `force`, a failed
-/// resource destroy only warns.
+/// records the resource for a later `env rm`. With `force`, failed resource
+/// destroy or Host root removal only warns and still removes the registry row.
 async fn destroy_claimed(
     registry: &Registry,
     metadata: &EnvironmentMetadata,
@@ -1550,7 +1550,9 @@ async fn destroy_claimed(
 ) -> anyhow::Result<()> {
     let id = metadata.environment.id();
     if let Some(driver) = driver {
-        if let Err(error) = driver.reset_root().await {
+        if driver.probe_resource().await == ResourceStatus::Present
+            && let Err(error) = driver.reset_root().await
+        {
             eprintln!("Warning: failed to reset the Host root of {id} before destroy: {error}");
         }
         if let Err(error) = driver.destroy_resource().await {
@@ -1562,12 +1564,21 @@ async fn destroy_claimed(
             eprintln!("Warning: failed to destroy the Driver resource of {id}: {error}");
         }
     }
-    remove_environment_root(
+    if let Err(error) = remove_environment_root(
         &metadata.environment.root_dir,
         driver_config,
         Some(metadata),
     )
-    .await?;
+    .await
+    {
+        if !force {
+            return Err(error);
+        }
+        eprintln!(
+            "Warning: failed to remove the Host root of {id} ({}): {error:#}",
+            metadata.environment.root_dir.display()
+        );
+    }
     delete_if_owned(registry, &id).await
 }
 
@@ -1726,6 +1737,7 @@ mod tests {
                 &DriverConfig::default(),
                 &AptPlan::default(),
                 &overrides,
+                None,
             );
             row.driver_metadata.insert(
                 crate::driver::SETUP_STATE_KEY.into(),
@@ -2283,6 +2295,40 @@ mod teardown_tests {
 
         assert!(fixture.row(&environment).await.is_none());
         assert!(!environment.root_dir.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn force_destroy_removes_registry_row_even_when_root_cannot_be_removed()
+    -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = Fixture::new().await;
+        let environment = fixture.environment(Persistence::Always, None).await;
+        let locked = environment.root_dir.join("locked");
+        std::fs::create_dir(&locked)?;
+        std::fs::write(locked.join("file"), b"x")?;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500))?;
+
+        let non_force = fixture
+            .claim_and_destroy(&environment, DestroyWhen::Reachable)
+            .await;
+        let force = fixture
+            .claim_and_destroy(&environment, DestroyWhen::Always)
+            .await;
+
+        // Restore permissions so TempDir cleanup succeeds regardless of outcome.
+        let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700));
+
+        assert!(
+            non_force.is_err(),
+            "non-force destroy must fail when root removal fails"
+        );
+        assert!(force?, "force destroy should succeed despite root failure");
+        assert!(
+            fixture.row(&environment).await.is_none(),
+            "force destroy should still drop the registry row"
+        );
         Ok(())
     }
 
